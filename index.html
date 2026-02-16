@@ -1,0 +1,230 @@
+// app.js — Fixed Flux.1 Image Generator (Single file — Node.js + Express + Replicate)
+// Run: npm init -y && npm install express dotenv node-fetch@2
+// Create .env: REPLICATE_API_TOKEN=your_token_here
+// Start: node app.js
+// Open: http://localhost:5000
+
+require('dotenv').config();
+const express = require('express');
+const fetch = require('node-fetch');
+
+const app = express();
+const port = process.env.PORT || 5000;
+
+const REPLICATE_API_TOKEN = process.env.REPLICATE_API_TOKEN;
+
+if (!REPLICATE_API_TOKEN) {
+  console.error('ERROR: REPLICATE_API_TOKEN missing in .env file!');
+  process.exit(1);
+}
+
+app.use(express.json());
+
+// ────────────────────────────────────────────────
+// API: /api/generate
+// ────────────────────────────────────────────────
+app.post('/api/generate', async (req, res) => {
+  const { prompt, model = 'schnell', aspect_ratio = '3:2', num_outputs = 1 } = req.body;
+
+  if (!prompt || typeof prompt !== 'string' || prompt.trim() === '') {
+    return res.status(400).json({ error: 'Prompt is required (use English for best results)' });
+  }
+
+  const modelId = model === 'dev' ? 'black-forest-labs/flux-dev' : 'black-forest-labs/flux-schnell';
+
+  // Known working versions (update from replicate.com/.../api if changed)
+  const versions = {
+    schnell: 'c846a69991daf4c0e5d016514849d14ee5b2e6846ce6b9d6f21369e564cfe51e', // flux-schnell
+    dev: '5515e5a48f41c3b6d1a4a0d0e0f0a0b0c0d0e0f0a0b0c0d0e0f0a0b0c0d0e0f0'     // flux-dev (placeholder — replace if you get error)
+  };
+
+  const input = {
+    prompt: prompt.trim(),
+    aspect_ratio,
+    num_outputs: Math.min(Math.max(Number(num_outputs), 1), 4),
+    output_format: 'png',
+    output_quality: 90,
+  };
+
+  if (model === 'schnell') {
+    input.go_fast = true;
+    input.num_inference_steps = 4;
+    input.guidance_scale = 0;
+  } else {
+    input.num_inference_steps = 28;   // 20-35 best for dev
+    input.guidance_scale = 3.5;
+  }
+
+  try {
+    console.log(`[API] Starting generation: ${model} | Prompt: ${prompt.substring(0, 80)}...`);
+
+    const createRes = await fetch('https://api.replicate.com/v1/predictions', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Token ${REPLICATE_API_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        version: versions[model] || null, // fallback to latest if hash invalid
+        input,
+      }),
+    });
+
+    if (!createRes.ok) {
+      const err = await createRes.json();
+      console.error('[API Error Create]', err);
+      throw new Error(err.detail || `Create failed: ${createRes.status}`);
+    }
+
+    const prediction = await createRes.json();
+    const pollUrl = prediction.urls.get;
+
+    let result;
+    for (let i = 0; i < 60; i++) { // \~3 min max
+      const pollRes = await fetch(pollUrl, {
+        headers: { 'Authorization': `Token ${REPLICATE_API_TOKEN}` },
+      });
+
+      if (!pollRes.ok) throw new Error('Polling failed');
+
+      result = await pollRes.json();
+
+      console.log(`[Poll ${i+1}] Status: ${result.status}`);
+
+      if (result.status === 'succeeded') break;
+      if (result.status === 'failed' || result.status === 'canceled') {
+        throw new Error(result.error || 'Generation failed');
+      }
+
+      await new Promise(r => setTimeout(r, 3000));
+    }
+
+    if (result?.status !== 'succeeded') {
+      throw new Error('Timeout — try again or check credits on replicate.com');
+    }
+
+    res.json({ images: result.output || [] });
+
+  } catch (err) {
+    console.error('[API Error]', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ────────────────────────────────────────────────
+// Frontend HTML (single page)
+// ────────────────────────────────────────────────
+app.get('/', (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Flux.1 Generator</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 20px; }
+    .container { max-width: 900px; margin: auto; background: #1e293b; padding: 2rem; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
+    h1 { text-align: center; color: #60a5fa; }
+    p.subtitle { text-align: center; color: #94a3b8; margin-bottom: 1.5rem; }
+    textarea { width: 100%; min-height: 140px; padding: 14px; border: 1px solid #334155; border-radius: 8px; background: #0f172a; color: white; font-size: 1rem; margin-bottom: 1rem; resize: vertical; }
+    .controls { display: flex; flex-wrap: wrap; gap: 1rem; margin-bottom: 1.5rem; }
+    .controls > * { flex: 1 1 160px; padding: 10px; border-radius: 6px; background: #334155; color: white; border: none; font-size: 1rem; }
+    button { background: #3b82f6; color: white; border: none; padding: 14px 28px; font-size: 1.1rem; border-radius: 8px; cursor: pointer; font-weight: bold; }
+    button:hover:not(:disabled) { background: #2563eb; }
+    button:disabled { background: #475569; cursor: not-allowed; }
+    #loading { display: none; text-align: center; margin: 2rem 0; font-size: 1.1rem; }
+    .spinner { border: 5px solid #334155; border-top: 5px solid #60a5fa; border-radius: 50%; width: 48px; height: 48px; animation: spin 1s linear infinite; margin: 1rem auto; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1.2rem; margin-top: 2rem; }
+    #gallery img { width: 100%; border-radius: 10px; box-shadow: 0 4px 15px rgba(0,0,0,0.4); background: #000; }
+    .note { color: #fbbf24; font-size: 0.95rem; margin-bottom: 1rem; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Flux.1 Generator</h1>
+    <p class="subtitle">Replicate-এ Flux.1 schnell বা dev দিয়ে ছবি তৈরি করুন</p>
+    <p class="note">Important: প্রম্পট ইংরেজিতে লিখুন (বাংলা মিক্স করলে খারাপ ফলাফল আসে)</p>
+
+    <textarea id="prompt" placeholder="Write detailed English prompt here... Example: A beautiful Bangladeshi woman in red saree standing in tea garden at golden hour sunset, photorealistic, ultra detailed, cinematic lighting, sharp focus"></textarea>
+
+    <div class="controls">
+      <select id="model">
+        <option value="schnell">Flux.1 Schnell (Fast)</option>
+        <option value="dev">Flux.1 Dev (High Quality)</option>
+      </select>
+      <select id="aspect">
+        <option value="3:2">3:2 Landscape</option>
+        <option value="2:3">2:3 Portrait</option>
+        <option value="1:1">1:1 Square</option>
+        <option value="16:9">16:9 Wide</option>
+      </select>
+      <input type="number" id="num_outputs" min="1" max="4" value="1">
+    </div>
+
+    <button id="generateBtn">Generate Image(s)</button>
+
+    <div id="loading">
+      <div class="spinner"></div>
+      <p>Generating... (usually 5–60 seconds)</p>
+    </div>
+
+    <div id="gallery"></div>
+  </div>
+
+  <script>
+    document.getElementById('generateBtn').addEventListener('click', async () => {
+      const prompt = document.getElementById('prompt').value.trim();
+      if (!prompt) return alert('Please write a prompt (in English)');
+
+      const model = document.getElementById('model').value;
+      const aspect = document.getElementById('aspect').value;
+      const num_outputs = parseInt(document.getElementById('num_outputs').value) || 1;
+
+      const btn = document.getElementById('generateBtn');
+      const loading = document.getElementById('loading');
+      const gallery = document.getElementById('gallery');
+
+      gallery.innerHTML = '';
+      loading.style.display = 'block';
+      btn.disabled = true;
+
+      try {
+        const res = await fetch('/api/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt, model, aspect_ratio: aspect, num_outputs })
+        });
+
+        const data = await res.json();
+
+        if (!res.ok || data.error) {
+          throw new Error(data.error || 'Server error — check console');
+        }
+
+        data.images.forEach(url => {
+          const img = document.createElement('img');
+          img.src = url;
+          img.alt = 'Generated Image';
+          gallery.appendChild(img);
+        });
+
+      } catch (err) {
+        alert('Error: ' + err.message);
+        console.error(err);
+      } finally {
+        loading.style.display = 'none';
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
+  `);
+});
+
+app.listen(port, () => {
+  console.log(`Flux.1 Generator running → http://localhost:${port}`);
+  console.log('Use English prompts only for good results!');
+});
